@@ -24,7 +24,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     const wanted = !dead && view?.polling && !document.hidden && !view.busy;
     if (!wanted) { clearTimeout(timer); timer = null; return; }
     if (timer) return; // the per-second countdown re-render must not keep resetting the poll timer
-    timer = setTimeout(() => { timer = null; flow.poll(); }, 3000);
+    timer = setTimeout(() => { timer = null; flow.poll(); }, view.phase?.pollMs ?? 3000);
   }
   const onVisible = () => { if (document.hidden) { clearTimeout(timer); timer = null; if (view) render(); } else flow.poll(); }; // hide QR/PIN at once, re-fetch when visible again
   document.addEventListener('visibilitychange', onVisible);

@@ -102,14 +102,14 @@ export function describePhase(status, ctx = {}) {
       return { step: 'scan', tone: 'error', polling: false, title: '以前と別のLINEアカウントです', body: hint || '以前接続したアカウントと違います。同じアカウントで認証し直してください。', action: RETRY };
     case 'connection_revoked':
       return { step: 'scan', tone: 'error', polling: false, title: '接続が無効になりました', body: [hint, '管理画面側が接続を拒否しています。接続を再開して、もう一度認証してください。'].filter(Boolean).join(' '), action: { id: 'retry', label: '接続を再開する' } };
-    case 'connection_error':
-      return { step: 'scan', tone: 'error', polling: true, title: '接続でエラーが出ています', body: [hint, '自動で再試行しています。数分たっても変わらない場合は、下の「やり直す」を押してください。'].filter(Boolean).join(' '), action: { id: 'retry', label: 'やり直す' }, detail: status?.errorCode || '' };
+    case 'connection_error': // the manager retries on its own (about every 5 minutes), so keep watching, slowly
+      return { step: 'scan', tone: 'error', polling: true, syncWatch: true, pollMs: 10000, title: '接続でエラーが出ています', body: [hint, '自動で再試行しています。数分たっても変わらない場合は、下の「やり直す」を押してください。'].filter(Boolean).join(' '), action: { id: 'retry', label: 'やり直す' }, detail: status?.errorCode || '' };
     case 'stopped':
       return { step: 'scan', tone: 'warn', polling: false, title: '接続は停止中です', body: '再開するには、QRを表示して認証します。保存済みの会話は削除されていません。', action: { id: 'retry', label: '接続を再開する' } };
     case 'connected': {
       const sync = syncState(status, ctx.connectedSince ?? now, now);
       if (sync === 'syncing') return { step: 'scan', tone: 'wait', polling: true, syncWatch: true, title: 'LINEにつながりました。最初の同期を待っています', body: '認証は成功しています。最初の同期が終わるまで、最大3分ほどかかることがあります。', action: null, account: status.accountName || '' };
-      if (sync === 'stalled') return { step: 'scan', tone: 'warn', polling: true, syncWatch: true, title: '認証はできましたが、同期がまだ始まりません',
+      if (sync === 'stalled') return { step: 'scan', tone: 'warn', polling: true, syncWatch: true, pollMs: 10000, title: '認証はできましたが、同期がまだ始まりません',
         body: [hint, '認証自体は成功しています（トークンの失効とは限りません）。この画面は自動で状態を確認し続けます。数分たっても進まない場合は、下のエラーコードを添えて管理者（同期を動かしている Manager Worker のログ）に確認してください。'].filter(Boolean).join(' '), action: null, detail: status?.errorCode || 'FIRST_SYNC_PENDING', account: status.accountName || '' };
       return { step: 'done', tone: 'success', polling: false, title: '接続できました', body: '次は、AIに話しかけるだけです。', action: null, account: status.accountName || '', rooms: status.roomCount ?? 0 };
     }
@@ -122,17 +122,18 @@ export function describePhase(status, ctx = {}) {
 export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {} }) {
   const s = {
     key: '', keyIssue: null, notice: null, accepted: false, hosting: null,
-    connectionId: null, status: null, connectedSince: 0, error: null, busy: false, step: 'key', pollUntil: 0, noticeRev: 0,
+    connectionId: null, status: null, connectedSince: 0, error: null, busy: false, step: 'key', pollUntil: 0, noticeRev: 0, epoch: 0,
   };
   const emit = () => onChange(view());
   async function call(path, method = 'GET', body) {
-    let response;
+    const epoch = s.epoch; let response;
     try {
       response = await fetcher(path, { method, redirect: 'error', cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(95000),
         headers: { Authorization: 'Bearer ' + s.key, 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     } catch (e) { throw { explained: explainApiError({ kind: e?.name === 'TimeoutError' ? 'timeout' : 'network' }) }; }
     const result = await response.json().catch(() => ({}));
-    if (!response.ok || result.success !== true) throw { explained: explainApiError({ status: response.status, code: result.code }) };
+    if (epoch !== s.epoch) throw { explained: { cancelled: true } }; // the owner left (forgot the key) while this was in flight
+    if (!response.ok || result.success !== true) throw { explained: { ...explainApiError({ status: response.status, code: result.code }), status: response.status } };
     return result.data;
   }
   const guard = async fn => {
@@ -140,6 +141,7 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
     s.busy = true; s.error = null; emit();
     try { await fn(); } catch (e) {
       const ex = e?.explained ?? explainApiError({ status: 500 });
+      if (ex.cancelled) return;
       s.error = ex.message; if (ex.keyProblem) { s.key = ''; s.step = 'key'; s.keyIssue = { code: 'unauthorized', message: ex.message }; s.error = null; }
       if (ex.needsNotice) { s.accepted = false; s.step = 'confirm'; s.noticeRev++; s.error = null; s.notice = await call('/api/personal-line/notice').catch(() => s.notice); s.accepted = s.notice?.accepted === true; }
     } finally { s.busy = false; emit(); }
@@ -177,19 +179,27 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
     if (!s.accepted && !noticeChecked) { s.error = '注意事項を読んで、チェックを入れてください。'; emit(); return; }
     if (!startChecked) { s.error = '接続を開始することへのチェックを入れてください。'; emit(); return; }
     await guard(async () => {
-      if (!s.accepted) { await call('/api/personal-line/consent', 'POST', { version: s.notice.version, accepted: true }); s.accepted = true; }
+      if (!s.accepted) {
+        try { await call('/api/personal-line/consent', 'POST', { version: s.notice.version, accepted: true }); s.accepted = true; } catch (e) {
+          if (e?.explained?.status !== 400) throw e;
+          // The notice changed after it was shown: re-read it and make the owner confirm the new text.
+          s.notice = await call('/api/personal-line/notice'); s.accepted = s.notice.accepted === true; s.noticeRev++; s.step = 'confirm';
+          s.error = '注意事項が更新されました。新しい内容をもう一度ご確認ください。'; return;
+        }
+      }
       if (!s.connectionId) s.connectionId = (await call('/api/openchat/managed/connectors', 'POST', { name: '自分のLINE' })).id;
       const current = await refreshStatus().catch(() => null);
       if (['connected', 'booting', 'restoring', 'authenticating', 'awaiting_qr', 'awaiting_pin'].includes(current?.phase)) { s.step = current.phase === 'connected' && s.step === 'done' ? 'done' : 'scan'; s.pollUntil = now() + 120000; return; } // never interrupt a login or restore that is already under way
       const base = `/api/openchat/managed/connectors/${encodeURIComponent(s.connectionId)}`;
       await call(base + '/start', 'POST');
-      await call(base + '/login', 'POST');
       s.step = 'scan'; s.pollUntil = now() + 120000; s.status = { phase: 'authenticating' };
-      await refreshStatus();
+      // A saved LINE session may still restore by itself: ask for a QR only if the status says a login is needed.
+      const after = await refreshStatus().catch(() => null);
+      if (!after || ['auth_required', 'expired', 'identity_mismatch', 'connection_revoked', 'stopped'].includes(after.phase)) { await call(base + '/login', 'POST'); await refreshStatus(); }
     });
   }
   const poll = () => guard(async () => { await refreshStatus(); });
-  const reset = () => { Object.assign(s, { key: '', keyIssue: null, notice: null, accepted: false, connectionId: null, status: null, connectedSince: 0, error: null, step: 'key', pollUntil: 0 }); emit(); };
+  const reset = () => { s.epoch++; Object.assign(s, { key: '', keyIssue: null, notice: null, accepted: false, connectionId: null, status: null, connectedSince: 0, error: null, step: 'key', pollUntil: 0 }); emit(); };
   function view() {
     const phase = s.status || s.step === 'scan' ? describePhase(s.status ?? { phase: 'unknown' }, { now: now(), connectedSince: s.connectedSince || now() }) : null;
     const index = STEPS.findIndex(x => x.id === s.step);

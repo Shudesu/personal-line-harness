@@ -23,6 +23,8 @@ MCP対応AI → 専用MCP → API Worker → D1（会話・送信状態）
 
 Cloudflare Workers、D1、R2、Durable Objectsを自分のアカウントで用意します。同期は原則60秒以上の間隔です。利用料は自分の契約・使用量に依存します。無料運用や常時接続の保証はしていません。The Harness Cloudの制御サービスへの通信は標準設定に含みません。
 
+接続画面は案内に沿って進むウィザードです（[docs/connect-wizard.md](docs/connect-wizard.md)）。デモは `/demo`。
+
 ## セットアップ
 
 Node.js 22.13以上、npm、Cloudflareの利用権限が必要です。
