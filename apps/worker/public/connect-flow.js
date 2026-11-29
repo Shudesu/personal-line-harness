@@ -37,6 +37,9 @@ export function explainApiError({ status = 0, code = '', kind = '' } = {}) {
   if (kind === 'network' || status === 0) return { message: 'サーバーに接続できません。ネットワークと、このページのURLを確認してください。', retry: true };
   if (status === 401) return { message: '管理キーが違います。セットアップで作った .local/api-secrets.json の ADMIN_API_KEY をコピーし直してください。', retry: false, keyProblem: true };
   if (status === 403) return { message: 'このページを別のサイト経由で開いていませんか。ブラウザのアドレス欄にサーバーのURLを直接入力して開いてください。', retry: false };
+  if (status === 409 && code === 'connection_limit') return { message: 'これ以上LINEアカウントを追加できません（上限に達しています）。使っていない接続を削除してから追加してください。', retry: false, limit: true };
+  if (status === 409 && code === 'request_reused') return { message: 'この追加操作は使用済みです。もう一度「追加」を押してください。', retry: true, reuse: true };
+  if (status === 409 && code === 'migration_required') return { message: '追加できませんでした。サーバーのデータベース更新（migrations/0005）が未適用の可能性があります。管理者に確認してください。', retry: false, limit: false };
   if (status === 409 && code === 'personal_line_notice_required') return { message: '先に注意事項の確認が必要です。', retry: false, needsNotice: true };
   if (status === 409) return { message: 'この環境では、QR接続がまだ有効になっていません。管理者設定（OPENCHAT_MANAGED_URL）を確認してください。', retry: false };
   if (status === 429) return { message: '短時間に操作が集中しました。1分ほど待ってからお試しください。', retry: true };
@@ -118,11 +121,39 @@ export function describePhase(status, ctx = {}) {
   }
 }
 
+/** One line per saved connection for the list: what state it is in, why, and the one button that moves it forward. */
+export function summarizeConnection(status, ctx = {}) {
+  const now = ctx.now ?? Date.now();
+  if (!status) return { tone: 'warn', label: '状態を確認できません', reason: '状態の取得に失敗しました。再接続で起動し直せます（保存済みの会話は消えません）。', cta: { id: 'reconnect', label: '再接続する' } };
+  const hint = errorHint(status.errorCode);
+  const keep = '保存済みの会話・連携設定は消えません。';
+  switch (status.phase) {
+    case 'connected': {
+      const sync = syncState(status, ctx.connectedSince ?? now, now);
+      // A sync error on a connection that synced before keeps lastSuccessAt: the current error wins over the old success.
+      if (sync === 'synced' && !status.errorCode) return { tone: 'success', label: '接続中', reason: '会話を同期できています。', cta: { id: 'open', label: '開く' } };
+      if (sync === 'syncing' && !status.errorCode) return { tone: 'wait', label: '最初の同期を待っています', reason: '認証は成功しています。最大3分ほどかかります。', cta: { id: 'open', label: '状況を見る' } };
+      // Still waiting but the connector already reports a sync error: do not make the owner wait out the grace window.
+      return { watch: true, tone: 'warn', label: '同期が止まっています', reason: [hint, '認証は有効です。同期を再開してみてください。', keep].filter(Boolean).join(' '), cta: { id: 'reconnect', label: '同期を再開する' } };
+    }
+    case 'stopped': return { tone: 'warn', label: '停止中', reason: '接続が止まっています。再接続するとQRと確認番号を取り直します。' + keep, cta: { id: 'reconnect', label: '再接続する' } };
+    case 'auth_required': return { tone: 'warn', label: '認証が切れています', reason: [hint, 'QRでもう一度ログインしてください。', keep].filter(Boolean).join(' '), cta: { id: 'reconnect', label: 'QRで再接続する' } };
+    case 'expired': return { tone: 'warn', label: 'QRの期限が切れました', reason: '新しいQRを表示してやり直せます。', cta: { id: 'reconnect', label: 'QRを取り直す' } };
+    case 'identity_mismatch': return { tone: 'error', label: '別のLINEアカウントで認証されました', reason: [hint, '登録したアカウントで認証し直してください。別のアカウントを使うなら「アカウントを追加」から。'].filter(Boolean).join(' '), cta: { id: 'reconnect', label: '同じアカウントで再接続する' } };
+    case 'connection_revoked': return { tone: 'error', label: '接続が無効になりました', reason: [hint, '管理画面側が接続を拒否しています。再接続で作り直します。', keep].filter(Boolean).join(' '), cta: { id: 'reconnect', label: '再接続する' } };
+    case 'connection_error': return { watch: true, tone: 'error', label: 'エラー（自動で再試行中）', reason: [hint, '数分待っても変わらない場合は、やり直してください。'].filter(Boolean).join(' '), cta: { id: 'reconnect', label: 'やり直す' } };
+    case 'awaiting_qr': case 'awaiting_pin': return { tone: 'action', label: 'LINEでの認証待ち', reason: '認証の途中です。QRまたは確認番号の画面を開いてください。', cta: { id: 'open', label: '認証画面を開く' } };
+    case 'booting': case 'restoring': case 'authenticating': return { tone: 'wait', label: '準備中', reason: '数秒〜数十秒かかります。', cta: { id: 'open', label: '状況を見る' } };
+    default: return { tone: 'warn', label: '状態を確認できません', reason: '再接続で起動し直せます。' + keep, cta: { id: 'reconnect', label: '再接続する' } };
+  }
+}
+
 /** Orchestrates the whole connect flow against an injected `fetch`. One button for the owner: confirm. */
-export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {} }) {
+export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {}, uuid = () => crypto.randomUUID() }) {
   const s = {
     key: '', keyIssue: null, notice: null, accepted: false, hosting: null,
     connectionId: null, status: null, connectedSince: 0, error: null, busy: false, step: 'key', pollUntil: 0, noticeRev: 0, epoch: 0,
+    connections: [], limit: null, adding: false, addKey: '', addName: '', pendingForce: false,
   };
   const emit = () => onChange(view());
   async function call(path, method = 'GET', body) {
@@ -143,6 +174,8 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
       const ex = e?.explained ?? explainApiError({ status: 500 });
       if (ex.cancelled) return;
       s.error = ex.message; if (ex.keyProblem) { s.key = ''; s.step = 'key'; s.keyIssue = { code: 'unauthorized', message: ex.message }; s.error = null; }
+      if (ex.limit) { s.adding = false; s.connectionId = null; s.status = null; s.step = 'list'; await loadList().catch(() => {}); }
+      if (ex.reuse) s.addKey = uuid();
       if (ex.needsNotice) { s.accepted = false; s.step = 'confirm'; s.noticeRev++; s.error = null; s.notice = await call('/api/personal-line/notice').catch(() => s.notice); s.accepted = s.notice?.accepted === true; }
     } finally { s.busy = false; emit(); }
   };
@@ -156,6 +189,20 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
     if (step === 'done') s.step = 'done'; else if (s.step === 'done' || data.phase === 'connected') s.step = 'scan';
     return data;
   }
+  /** Read every saved personal connection and its real status. One failing status does not hide the others. */
+  async function loadList(rows) {
+    const list = rows ?? await call('/api/openchat/connectors');
+    const managed = list.filter(r => r.mode === 'managed' && r.enabled === 1);
+    const old = new Map(s.connections.map(c => [c.id, c]));
+    s.connections = await Promise.all(managed.map(async r => {
+      let status = null;
+      try { status = await call(`/api/openchat/managed/connectors/${encodeURIComponent(r.id)}/status`); } catch (e) { if (e?.explained?.cancelled) throw e; }
+      const before = old.get(r.id);
+      const since = status?.phase === 'connected' ? (before?.since || now()) : 0;
+      return { id: r.id, name: typeof r.name === 'string' ? r.name : '', accountName: status?.accountName || r.account_name || '', status, since };
+    }));
+  }
+  const toList = async () => { await loadList(); s.connectionId = null; s.status = null; s.adding = false; s.pendingForce = false; s.connectedSince = 0; s.pollUntil = 0; s.step = s.connections.length ? 'list' : 'confirm'; };
   async function enterKey(raw) {
     if (s.busy) return; // a second paste must not swap the key under an in-flight validation
     const { key, issue } = normalizeKey(raw);
@@ -166,16 +213,14 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
       const notice = await call('/api/personal-line/notice');
       s.notice = notice; s.accepted = notice.accepted === true;
       s.hosting = await call('/api/openchat/hosting').catch(() => null);
-      const rows = await call('/api/openchat/connectors');
-      const row = rows.find(r => r.mode === 'managed' && r.enabled === 1);
-      s.connectionId = row?.id ?? null;
-      s.step = 'confirm';
-      if (s.connectionId) { try { await refreshStatus(); } catch { /* Not started yet: keep the confirm step. */ } }
-      if (s.step !== 'done' && s.status && ['awaiting_qr', 'awaiting_pin', 'authenticating'].includes(s.status.phase)) { s.step = 'scan'; s.pollUntil = now() + 120000; }
+      s.limit = Number.isInteger(s.hosting?.maxConnections) ? s.hosting.maxConnections : null;
+      s.connectionId = null; s.status = null;
+      await toList(); // one or more saved connections → the list (add / reconnect from there); none → first-time confirm
     });
   }
   /** The single action: confirm → (consent) → (create) → start → login → show QR. */
-  async function begin({ noticeChecked = false, startChecked = false } = {}) {
+  async function begin({ noticeChecked = false, startChecked = false, force = false } = {}) {
+    force = force || s.pendingForce; // a resume-sync click survives the notice confirmation step
     if (!s.accepted && !noticeChecked) { s.error = '注意事項を読んで、チェックを入れてください。'; emit(); return; }
     if (!startChecked) { s.error = '接続を開始することへのチェックを入れてください。'; emit(); return; }
     await guard(async () => {
@@ -187,30 +232,63 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
           s.error = '注意事項が更新されました。新しい内容をもう一度ご確認ください。'; return;
         }
       }
-      if (!s.connectionId) s.connectionId = (await call('/api/openchat/managed/connectors', 'POST', { name: '自分のLINE' })).id;
+      if (!s.connectionId) {
+        // Adding another account carries a one-time key, so a double click or a retry returns the same new connection.
+        const body = s.adding ? { name: s.addName, additional: true, requestKey: s.addKey } : { name: '自分のLINE' };
+        s.connectionId = (await call('/api/openchat/managed/connectors', 'POST', body)).id; s.adding = false;
+      }
       const current = await refreshStatus().catch(() => null);
-      if (['connected', 'booting', 'restoring', 'authenticating', 'awaiting_qr', 'awaiting_pin'].includes(current?.phase)) { s.step = current.phase === 'connected' && s.step === 'done' ? 'done' : 'scan'; s.pollUntil = now() + 120000; return; } // never interrupt a login or restore that is already under way
+      if (force && current?.phase === 'connected') s.connectedSince = now(); // restart the first-sync grace window
+      if ((force ? ['booting', 'restoring', 'authenticating', 'awaiting_qr', 'awaiting_pin'] : ['connected', 'booting', 'restoring', 'authenticating', 'awaiting_qr', 'awaiting_pin']).includes(current?.phase)) { s.step = current.phase === 'connected' && s.step === 'done' ? 'done' : 'scan'; s.pollUntil = now() + 120000; return; } // never interrupt a login or restore that is already under way
       const base = `/api/openchat/managed/connectors/${encodeURIComponent(s.connectionId)}`;
-      await call(base + '/start', 'POST');
+      await call(base + '/start', 'POST'); s.pendingForce = false;
       s.step = 'scan'; s.pollUntil = now() + 120000; s.status = { phase: 'authenticating' };
       // A saved LINE session may still restore by itself: ask for a QR only if the status says a login is needed.
       const after = await refreshStatus().catch(() => null);
       if (!after || ['auth_required', 'expired', 'identity_mismatch', 'connection_revoked', 'stopped'].includes(after.phase)) { await call(base + '/login', 'POST'); await refreshStatus(); }
     });
   }
-  const poll = () => guard(async () => { await refreshStatus(); });
-  const reset = () => { s.epoch++; Object.assign(s, { key: '', keyIssue: null, notice: null, accepted: false, connectionId: null, status: null, connectedSince: 0, error: null, step: 'key', pollUntil: 0 }); emit(); };
+  const poll = () => guard(async () => { if (s.step === 'list') await loadList(); else await refreshStatus(); });
+  /** Open one saved connection (see its QR / progress / result). */
+  const open = id => guard(async () => {
+    if (!s.connections.some(c => c.id === id)) return;
+    s.connectionId = id; s.status = null; s.connectedSince = s.connections.find(c => c.id === id)?.since || 0;
+    await refreshStatus();
+    if (s.step !== 'done') s.step = 'scan'; // refreshStatus only moves done/connected; an in-progress login must show its QR/PIN
+    s.pollUntil = now() + 120000;
+  });
+  /** Reconnect a stopped / signed-out connection in place: same connection, saved conversations and settings untouched. */
+  async function reconnect(id, { force = false } = {}) {
+    if (s.busy || !s.connections.some(c => c.id === id)) return;
+    s.connectionId = id; s.status = null; s.error = null; s.pendingForce = force;
+    if (!s.accepted) { s.step = 'confirm'; s.noticeRev++; emit(); return; } // the notice must be confirmed first (a changed notice asks again)
+    s.connectedSince = 0;
+    await begin({ startChecked: true, force });
+  }
+  /** Start adding another LINE account. Nothing is created until the owner confirms. */
+  function addAccount() {
+    if (s.busy) return;
+    if (s.limit != null && s.connections.length >= s.limit) { s.error = `LINEアカウントは${s.limit}件まで接続できます。使っていない接続を削除すると追加できます。`; emit(); return; }
+    s.adding = true; s.pendingForce = false; s.noticeRev++; s.connectionId = null; s.status = null; s.connectedSince = 0; s.error = null; s.addKey = uuid(); s.addName = `LINEアカウント ${s.connections.length + 1}`; s.step = 'confirm'; emit();
+  }
+  const backToList = () => guard(toList);
+  const reset = () => { s.epoch++; Object.assign(s, { key: '', keyIssue: null, notice: null, accepted: false, connectionId: null, status: null, connectedSince: 0, error: null, step: 'key', pollUntil: 0, connections: [], limit: null, adding: false, addKey: '', addName: '', hosting: null, pendingForce: false }); emit(); };
+  const listSummaries = () => s.connections.map(c => summarizeConnection(c.status, { now: now(), connectedSince: c.since || now() }));
   function view() {
-    const phase = s.status || s.step === 'scan' ? describePhase(s.status ?? { phase: 'unknown' }, { now: now(), connectedSince: s.connectedSince || now() }) : null;
+    const phase = (s.status || s.step === 'scan') && s.step !== 'list' ? describePhase(s.status ?? { phase: 'unknown' }, { now: now(), connectedSince: s.connectedSince || now() }) : null;
     const index = STEPS.findIndex(x => x.id === s.step);
     return {
       step: s.step, noticeRev: s.noticeRev, busy: s.busy, error: s.error, keyIssue: s.keyIssue, notice: s.notice, accepted: s.accepted,
       managedUnavailable: s.hosting?.managedAvailable === false, hasConnection: !!s.connectionId,
-      phase: s.step === 'key' || s.step === 'confirm' ? null : phase,
-      polling: s.step === 'scan' && !!phase?.polling && (now() <= s.pollUntil || phase.tone === 'wait' || phase.tone === 'action' || phase.syncWatch === true),
-      stepper: STEPS.map((x, i) => ({ ...x, state: i < index ? 'done' : i === index ? 'current' : 'todo' })),
+      phase: s.step === 'key' || s.step === 'confirm' || s.step === 'list' ? null : phase,
+      connections: s.connections.map(c => ({ id: c.id, name: c.name, accountName: c.accountName, summary: summarizeConnection(c.status, { now: now(), connectedSince: c.since || now() }) })),
+      limit: s.limit, atLimit: s.limit != null && s.connections.length >= s.limit, adding: s.adding, addName: s.addName, canGoBack: s.connections.length > 0 || s.step === 'scan' || s.step === 'done',
+      polling: s.step === 'list' ? listSummaries().some(m => m.tone === 'wait' || m.tone === 'action' || m.watch)
+        : s.step === 'scan' && !!phase?.polling && (now() <= s.pollUntil || phase.tone === 'wait' || phase.tone === 'action' || phase.syncWatch === true),
+      pollMs: s.step === 'list' ? (listSummaries().some(m => m.tone === 'wait' || m.tone === 'action') ? 5000 : 15000) : undefined, // recoverable errors are watched slowly
+      stepper: s.step === 'list' ? [] : STEPS.map((x, i) => ({ ...x, state: i < index ? 'done' : i === index ? 'current' : 'todo' })),
       prompt: AI_PROMPT,
     };
   }
-  return { enterKey, begin, poll, reset, view, retry: () => begin({ noticeChecked: true, startChecked: true }), state: s };
+  return { enterKey, begin, poll, reset, view, open, reconnect, addAccount, backToList, retry: () => begin({ noticeChecked: true, startChecked: true }), state: s };
 }

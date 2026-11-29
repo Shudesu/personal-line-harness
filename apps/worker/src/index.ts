@@ -7,7 +7,7 @@ export type Env = {
   Bindings: {
     DB: D1Database; IMAGES: R2Bucket; ASSETS: Fetcher; ADMIN_API_KEY: string;
     OPENCHAT_MANAGED_URL?: string; OPENCHAT_MANAGED_SECRET?: string; OPENCHAT_TENANT_ID?: string;
-    OPENCHAT_AUTOMATION_ENABLED?: string; OPENCHAT_AI_URL?: string;
+    OPENCHAT_AUTOMATION_ENABLED?: string; OPENCHAT_MAX_CONNECTIONS?: string; OPENCHAT_AI_URL?: string;
   };
   Variables: { staff: { id: string; name: string; role: 'owner' | 'admin' | 'staff' } };
 };
