@@ -20,11 +20,11 @@ const SCENARIOS = [
   { id: 'pin', label: '3 確認番号', auto: true, status: { phase: 'awaiting_pin', pin: '4821', expiresIn: 80000 } },
   { id: 'expired', label: '3 QR期限切れ', auto: true, status: { phase: 'expired' } },
   { id: 'syncing', label: '3 最初の同期待ち', auto: true, status: { phase: 'connected', accountName: 'サンプル太郎', metrics: { startedAt: -30000 } } },
-  { id: 'stalled', label: '3 同期が進まない', auto: true, status: { phase: 'connected', accountName: 'サンプル太郎', metrics: { startedAt: -min(10) } } },
+  { id: 'stalled', label: '3 同期が進まない', auto: true, skewAfter: min(10), status: { phase: 'connected', accountName: 'サンプル太郎', metrics: { startedAt: -min(10) } } },
   { id: 'mismatch', label: '3 別アカウント', auto: true, status: { phase: 'identity_mismatch', errorCode: 'ACCOUNT_MISMATCH' } },
   { id: 'revoked', label: '3 接続が無効', auto: true, status: { phase: 'connection_revoked', errorCode: 'HTTP_401' } },
   { id: 'error', label: '3 接続エラー', auto: true, status: { phase: 'connection_error', errorCode: 'HARNESS_UNAVAILABLE' } },
-  { id: 'server', label: '3 サーバー障害', auto: true, status: { phase: 'authenticating' }, failStart: 503 },
+  { id: 'server', label: '3 サーバー障害', auto: true, status: { phase: 'auth_required' }, failStart: 503 },
   { id: 'done', label: '4 完了', auto: true, status: { phase: 'connected', accountName: 'サンプル太郎', roomCount: 0, metrics: { lastSuccessAt: 1, startedAt: -min(5) } } },
 ];
 
@@ -61,19 +61,21 @@ function mockFetch(sc, t0) {
   };
 }
 
-let current;
+let current; let skew = 0;
 function select(id) {
   const sc = SCENARIOS.find(s => s.id === id);
   current?.destroy();
   document.querySelectorAll('#scenarios button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.id === id)));
   location.hash = id;
   const root = document.getElementById('app');
-  current = mountWizard(root, { fetcher: mockFetch(sc), initialKey: '' });
-  const feed = async text => { await current.flow.enterKey(text); if (sc.auto) await current.flow.begin({ noticeChecked: true, startChecked: true }); };
+  skew = 0;
+  const mounted = current = mountWizard(root, { fetcher: mockFetch(sc), now: () => Date.now() + skew, initialKey: '' });
+  const feed = async text => { await mounted.flow.enterKey(text); if (current !== mounted) return; if (sc.auto) await mounted.flow.begin({ noticeChecked: true, startChecked: true });
+    if (current === mounted && sc.skewAfter) { skew = sc.skewAfter; await mounted.flow.poll(); } }; // skewAfter fast-forwards the page clock to show a stalled first sync
   if (sc.keyText) feed(sc.keyText);
   else if (!sc.noKey && id !== 'journey') feed(KEY);
   else if (id === 'journey') root.querySelector('#key').placeholder = 'デモ：32文字以上なら何を貼っても進みます';
-  window.__demo = { id, flow: current.flow, key: KEY };
+  window.__demo = { id, flow: mounted.flow, key: KEY };
 }
 const bar = document.getElementById('scenarios');
 for (const sc of SCENARIOS) { const b = document.createElement('button'); b.textContent = sc.label; b.dataset.id = sc.id; b.setAttribute('aria-pressed', 'false'); b.addEventListener('click', () => select(sc.id)); bar.append(b); }

@@ -18,7 +18,7 @@ function mediaSlot(name) {
 export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () => Date.now(), initialKey = '' } = {}) {
   let view; let timer = null; let tick; let dead = false;
   const flow = createFlow({ fetcher, now, onChange: v => { view = v; render(); } });
-  const draft = { notice: false, start: false, keyText: '' };
+  const draft = { notice: false, start: false, keyText: '' }; let noticeRev = 0;
 
   function schedule() {
     const wanted = !dead && view?.polling && !document.hidden && !view.busy;
@@ -26,7 +26,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     if (timer) return; // the per-second countdown re-render must not keep resetting the poll timer
     timer = setTimeout(() => { timer = null; flow.poll(); }, 3000);
   }
-  const onVisible = () => { if (document.hidden) { clearTimeout(timer); timer = null; if (flow.state.status) { flow.state.status.qrImage = null; flow.state.status.pin = null; } } else schedule(); };
+  const onVisible = () => { if (document.hidden) { clearTimeout(timer); timer = null; if (view) render(); } else flow.poll(); }; // hide QR/PIN at once, re-fetch when visible again
   document.addEventListener('visibilitychange', onVisible);
 
   function stepper() {
@@ -36,7 +36,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
   const err = () => view.error ? el('p', { class: 'msg error', role: 'alert' }, view.error) : null;
 
   function keyStep() {
-    const input = el('input', { id: 'key', type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: '貼り付けると自動で確認します', 'aria-describedby': 'key-msg' });
+    const input = el('input', { id: 'key', disabled: view.busy, type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: '貼り付けると自動で確認します', 'aria-describedby': 'key-msg' });
     input.value = draft.keyText;
     const check = () => { draft.keyText = ''; const v = input.value; input.value = ''; flow.enterKey(v); };
     input.addEventListener('paste', () => setTimeout(check, 0));
@@ -51,6 +51,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
   }
 
   function confirmStep() {
+    if (view.noticeRev !== noticeRev) { noticeRev = view.noticeRev; draft.notice = false; draft.start = false; } // a new notice version needs a fresh confirmation
     const notice = view.notice;
     const box = (id, text, key) => { const c = el('input', { id, type: 'checkbox' }); c.checked = draft[key]; c.addEventListener('change', () => { draft[key] = c.checked; update(); }); return el('label', { class: 'check', for: id }, c, el('span', {}, text)); };
     const go = el('button', { id: 'begin', class: 'primary', onclick: () => flow.begin({ noticeChecked: draft.notice, startChecked: draft.start }) }, view.accepted ? 'QRを表示する' : '確認して、QRを表示する');
@@ -77,7 +78,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     if (typeof p.countdown === 'number') pieces.push(el('p', { class: 'hint' }, `あと ${p.countdown} 秒で期限切れ。切れてもやり直せます。`));
     if (p.detail) pieces.push(el('p', { class: 'hint' }, 'エラーコード: ', el('code', {}, p.detail)));
     const actions = [];
-    if (p.action) actions.push(el('button', { class: 'primary', disabled: view.busy, onclick: () => (p.action.id === 'restart' ? flow.restart() : p.action.id === 'refresh' ? flow.poll() : flow.retry()) }, p.action.label));
+    if (p.action) actions.push(el('button', { class: 'primary', disabled: view.busy, onclick: () => (p.action.id === 'refresh' ? flow.poll() : flow.retry()) }, p.action.label));
     if (!view.polling) actions.push(el('button', { class: 'ghost', disabled: view.busy, onclick: () => flow.poll() }, '状態を確認'));
     return el('div', { class: p.qr || p.pin ? 'split' : '' }, el('div', {}, pieces, actions.length ? el('div', { class: 'actions' }, actions) : null, err()),
       p.qr || p.pin ? el('aside', { class: 'help' }, el('h3', {}, '読み取り方'), mediaSlot('scan'),
@@ -99,14 +100,15 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     if (dead) return;
     // QR / PIN are read straight from the latest status so they are never kept in the flow's public view.
     const st = flow.state.status;
-    view.stateQr = st?.phase === 'awaiting_qr' && typeof st.qrImage === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(st.qrImage) && st.qrImage.length < 200000 ? st.qrImage : null;
-    view.statePin = st?.phase === 'awaiting_pin' && /^\d{4,12}$/.test(String(st.pin)) ? String(st.pin) : null;
+    const visible = !document.hidden;
+    view.stateQr = visible && st?.phase === 'awaiting_qr' && typeof st.qrImage === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(st.qrImage) && st.qrImage.length < 200000 ? st.qrImage : null;
+    view.statePin = visible && st?.phase === 'awaiting_pin' && /^\d{4,12}$/.test(String(st.pin)) ? String(st.pin) : null;
     const body = view.step === 'key' ? keyStep() : view.step === 'confirm' ? confirmStep() : view.step === 'scan' ? scanStep() : doneStep();
     root.replaceChildren(stepper(), el('section', { class: 'card', 'data-step': view.step }, body));
     schedule();
   }
   clearInterval(tick);
-  tick = setInterval(() => { if (view?.phase?.countdown != null && !document.hidden) render(); }, 1000);
+  tick = setInterval(() => { if (view?.phase?.countdown != null && !document.hidden) { view = flow.view(); render(); } }, 1000);
   view = flow.view(); render();
   if (initialKey) flow.enterKey(initialKey);
   return { flow, destroy() { dead = true; clearTimeout(timer); clearInterval(tick); document.removeEventListener('visibilitychange', onVisible); } };

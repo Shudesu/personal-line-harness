@@ -53,6 +53,10 @@ const ERROR_CODE_HINTS = {
   INVALID_SESSION: 'ログインの有効期限が切れました。',
   AUTH_REQUIRED: 'ログインが必要です。',
   NOT_BOOTSTRAPPED: '接続がまだ起動していません。',
+  PERSONAL_INITIAL_SYNC_BACKLOG: '最初の同期で、連携した会話に新着が多すぎて止まりました。しばらくしてから状態を確認してください。',
+  PERSONAL_SYNC_BACKLOG: '同期する新着が多すぎて追いついていません。しばらくしてから状態を確認してください。',
+  PERSONAL_SYNC_UNAVAILABLE: 'LINEから会話を取得できませんでした。少し待って状態を確認してください。',
+  PERSONAL_DISCOVERY_UNAVAILABLE: 'LINEから会話の候補を取得できませんでした。少し待って状態を確認してください。',
   CONFIG_CONFLICT: '接続の設定が既存のものと食い違っています。新しい接続を作らず、管理者に確認してください。',
 };
 export function errorHint(code) {
@@ -104,9 +108,9 @@ export function describePhase(status, ctx = {}) {
       return { step: 'scan', tone: 'warn', polling: false, title: '接続は停止中です', body: '再開するには、QRを表示して認証します。保存済みの会話は削除されていません。', action: { id: 'retry', label: '接続を再開する' } };
     case 'connected': {
       const sync = syncState(status, ctx.connectedSince ?? now, now);
-      if (sync === 'syncing') return { step: 'scan', tone: 'wait', polling: true, title: 'LINEにつながりました。最初の同期を待っています', body: '認証は成功しています。最初の同期が終わるまで、最大3分ほどかかることがあります。', action: null, account: status.accountName || '' };
-      if (sync === 'stalled') return { step: 'scan', tone: 'warn', polling: true, title: '認証はできましたが、同期がまだ始まりません',
-        body: [hint, '認証自体は成功しています（トークンの失効とは限りません）。状態をもう一度確認し、それでも進まない場合は「接続を再起動する」を押してください（QRの読み取りは不要です）。'].filter(Boolean).join(' '), action: { id: 'restart', label: '接続を再起動する' }, detail: status?.errorCode || 'FIRST_SYNC_PENDING', account: status.accountName || '' };
+      if (sync === 'syncing') return { step: 'scan', tone: 'wait', polling: true, syncWatch: true, title: 'LINEにつながりました。最初の同期を待っています', body: '認証は成功しています。最初の同期が終わるまで、最大3分ほどかかることがあります。', action: null, account: status.accountName || '' };
+      if (sync === 'stalled') return { step: 'scan', tone: 'warn', polling: true, syncWatch: true, title: '認証はできましたが、同期がまだ始まりません',
+        body: [hint, '認証自体は成功しています（トークンの失効とは限りません）。この画面は自動で状態を確認し続けます。数分たっても進まない場合は、下のエラーコードを添えて管理者（同期を動かしている Manager Worker のログ）に確認してください。'].filter(Boolean).join(' '), action: null, detail: status?.errorCode || 'FIRST_SYNC_PENDING', account: status.accountName || '' };
       return { step: 'done', tone: 'success', polling: false, title: '接続できました', body: '次は、AIに話しかけるだけです。', action: null, account: status.accountName || '', rooms: status.roomCount ?? 0 };
     }
     default:
@@ -118,7 +122,7 @@ export function describePhase(status, ctx = {}) {
 export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {} }) {
   const s = {
     key: '', keyIssue: null, notice: null, accepted: false, hosting: null,
-    connectionId: null, status: null, connectedSince: 0, error: null, busy: false, step: 'key', pollUntil: 0,
+    connectionId: null, status: null, connectedSince: 0, error: null, busy: false, step: 'key', pollUntil: 0, noticeRev: 0,
   };
   const emit = () => onChange(view());
   async function call(path, method = 'GET', body) {
@@ -137,20 +141,21 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
     try { await fn(); } catch (e) {
       const ex = e?.explained ?? explainApiError({ status: 500 });
       s.error = ex.message; if (ex.keyProblem) { s.key = ''; s.step = 'key'; s.keyIssue = { code: 'unauthorized', message: ex.message }; s.error = null; }
-      if (ex.needsNotice) { s.accepted = false; s.step = 'confirm'; }
+      if (ex.needsNotice) { s.accepted = false; s.step = 'confirm'; s.noticeRev++; s.error = null; s.notice = await call('/api/personal-line/notice').catch(() => s.notice); s.accepted = s.notice?.accepted === true; }
     } finally { s.busy = false; emit(); }
   };
   async function refreshStatus() {
     if (!s.connectionId) return null;
     const data = await call(`/api/openchat/managed/connectors/${encodeURIComponent(s.connectionId)}/status`);
     s.status = data;
-    if (data.phase === 'connected' && !s.connectedSince) s.connectedSince = typeof data.metrics?.startedAt === 'number' ? data.metrics.startedAt : now();
+    if (data.phase === 'connected' && !s.connectedSince) s.connectedSince = now(); // first time this page saw the login succeed (metrics.startedAt is runtime boot, not login)
     if (data.phase !== 'connected') s.connectedSince = 0;
     const step = describePhase(data, { now: now(), connectedSince: s.connectedSince }).step;
     if (step === 'done') s.step = 'done'; else if (s.step === 'done' || data.phase === 'connected') s.step = 'scan';
     return data;
   }
   async function enterKey(raw) {
+    if (s.busy) return; // a second paste must not swap the key under an in-flight validation
     const { key, issue } = normalizeKey(raw);
     s.keyIssue = issue; s.error = null;
     if (issue) { s.key = ''; emit(); return; }
@@ -175,7 +180,7 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
       if (!s.accepted) { await call('/api/personal-line/consent', 'POST', { version: s.notice.version, accepted: true }); s.accepted = true; }
       if (!s.connectionId) s.connectionId = (await call('/api/openchat/managed/connectors', 'POST', { name: '自分のLINE' })).id;
       const current = await refreshStatus().catch(() => null);
-      if (current?.phase === 'connected') return;
+      if (['connected', 'booting', 'restoring', 'authenticating', 'awaiting_qr', 'awaiting_pin'].includes(current?.phase)) { s.step = current.phase === 'connected' && s.step === 'done' ? 'done' : 'scan'; s.pollUntil = now() + 120000; return; } // never interrupt a login or restore that is already under way
       const base = `/api/openchat/managed/connectors/${encodeURIComponent(s.connectionId)}`;
       await call(base + '/start', 'POST');
       await call(base + '/login', 'POST');
@@ -183,24 +188,19 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
       await refreshStatus();
     });
   }
-  /** Restart the connector without a new login (for a connection that is logged in but not syncing). */
-  const restart = () => guard(async () => {
-    await call(`/api/openchat/managed/connectors/${encodeURIComponent(s.connectionId)}/start`, 'POST');
-    s.connectedSince = 0; s.pollUntil = now() + 120000; await refreshStatus();
-  });
   const poll = () => guard(async () => { await refreshStatus(); });
   const reset = () => { Object.assign(s, { key: '', keyIssue: null, notice: null, accepted: false, connectionId: null, status: null, connectedSince: 0, error: null, step: 'key', pollUntil: 0 }); emit(); };
   function view() {
     const phase = s.status || s.step === 'scan' ? describePhase(s.status ?? { phase: 'unknown' }, { now: now(), connectedSince: s.connectedSince || now() }) : null;
     const index = STEPS.findIndex(x => x.id === s.step);
     return {
-      step: s.step, busy: s.busy, error: s.error, keyIssue: s.keyIssue, notice: s.notice, accepted: s.accepted,
+      step: s.step, noticeRev: s.noticeRev, busy: s.busy, error: s.error, keyIssue: s.keyIssue, notice: s.notice, accepted: s.accepted,
       managedUnavailable: s.hosting?.managedAvailable === false, hasConnection: !!s.connectionId,
       phase: s.step === 'key' || s.step === 'confirm' ? null : phase,
-      polling: s.step === 'scan' && !!phase?.polling && (now() <= s.pollUntil || phase.tone === 'wait' || phase.tone === 'action'),
+      polling: s.step === 'scan' && !!phase?.polling && (now() <= s.pollUntil || phase.tone === 'wait' || phase.tone === 'action' || phase.syncWatch === true),
       stepper: STEPS.map((x, i) => ({ ...x, state: i < index ? 'done' : i === index ? 'current' : 'todo' })),
       prompt: AI_PROMPT,
     };
   }
-  return { enterKey, begin, poll, restart, reset, view, retry: () => begin({ noticeChecked: true, startChecked: true }), state: s };
+  return { enterKey, begin, poll, reset, view, retry: () => begin({ noticeChecked: true, startChecked: true }), state: s };
 }

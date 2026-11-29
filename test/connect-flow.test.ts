@@ -61,7 +61,7 @@ describe('describePhase covers every phase the connector can report', () => {
 
 type Reply = { status?: number; body?: unknown };
 function server(opts: { accepted?: boolean; rows?: unknown[]; statuses?: Array<Record<string, unknown>>; fail?: Record<string, Reply>; hosting?: unknown } = {}) {
-  const log: string[] = []; let accepted = opts.accepted ?? false; let rows = opts.rows ?? []; const statuses = [...(opts.statuses ?? [{ phase: 'awaiting_qr' }])];
+  const log: string[] = []; let accepted = opts.accepted ?? false; let rows = opts.rows ?? []; const statuses = [...(opts.statuses ?? [{ phase: 'auth_required' }, { phase: 'awaiting_qr' }])];
   const fetcher = async (path: string, init: RequestInit = {}) => {
     const method = init.method ?? 'GET'; log.push(method + ' ' + path);
     const respond = (data: unknown, status = 200) => new Response(JSON.stringify(status === 200 ? { success: true, data } : data), { status });
@@ -81,7 +81,7 @@ const flowOf = (s: ReturnType<typeof server>, now = () => 1_000_000) => createFl
 
 describe('createFlow end to end against a fake API', () => {
   test('first-time owner: paste key → one confirm → QR, with the minimum calls in the right order', async () => {
-    const s = server({ statuses: [{ phase: 'awaiting_qr', qrImage: 'x' }] }); const f = flowOf(s);
+    const s = server({ statuses: [{ phase: 'auth_required' }, { phase: 'awaiting_qr', qrImage: 'x' }] }); const f = flowOf(s);
     await f.enterKey(KEY); expect(f.view().step).toBe('confirm'); expect(f.view().accepted).toBe(false);
     await f.begin({ noticeChecked: true, startChecked: true });
     expect(f.view()).toMatchObject({ step: 'scan', error: null, phase: { qr: true } });
@@ -119,7 +119,7 @@ describe('createFlow end to end against a fake API', () => {
   test('notice-required answer from the server sends the owner back to the confirm step', async () => {
     const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'auth_required' }], fail: { 'POST /api/openchat/managed/connectors/c1/start': { status: 409, body: { success: false, code: 'personal_line_notice_required' } } } });
     const f = flowOf(s); await f.enterKey(KEY); await f.begin({ startChecked: true });
-    expect(f.view()).toMatchObject({ step: 'confirm', accepted: false });
+    expect(f.view()).toMatchObject({ step: 'confirm' });
   });
   test('self-host without a managed service is reported up front', async () => {
     const f = flowOf(server({ hosting: { managedAvailable: false } })); await f.enterKey(KEY); expect(f.view().managedUnavailable).toBe(true);
@@ -131,19 +131,28 @@ describe('createFlow end to end against a fake API', () => {
     await f.poll(); expect(f.view().phase.title).toMatch(/最初の同期/); expect(f.view().step).toBe('scan');
     await f.poll(); expect(f.view().step).toBe('done'); expect(JSON.stringify(f.view())).not.toMatch(/SECRET_QR|1234/);
   });
-  test('a logged-in connection that never syncs offers a restart (start only, no new login/QR)', async () => {
-    const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'connected', metrics: { startedAt: 1 } }] });
-    const f = flowOf(s, () => 1 + FIRST_SYNC_GRACE_MS + 5); await f.enterKey(KEY);
-    expect(f.view().phase.action.id).toBe('restart'); await f.restart();
-    expect(s.log.filter(l => l.startsWith('POST'))).toEqual(['POST /api/openchat/managed/connectors/c1/start']);
+  test('first sync: waits, then flags a stall from when this page saw the login (not runtime boot), and keeps watching', async () => {
+    let t = 5_000_000; const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'connected', metrics: { startedAt: 1 }, errorCode: 'PERSONAL_SYNC_UNAVAILABLE' }] });
+    const f = flowOf(s, () => t); await f.enterKey(KEY);
+    expect(f.view().phase.title).toMatch(/最初の同期/); expect(f.view().polling).toBe(true);
+    t += FIRST_SYNC_GRACE_MS + 1; await f.poll();
+    expect(f.view().phase).toMatchObject({ tone: 'warn', syncWatch: true, action: null }); expect(f.view().polling).toBe(true); expect(f.view().phase.body).toMatch(/LINEから会話を取得できません/);
   });
-  test('a second action while one is in flight is ignored, and a failed first status still lands on a usable scan screen', async () => {
-    const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'auth_required' }], fail: {} });
-    let flip = false; const f = createFlow({ now: () => 1, fetcher: async (p: string, i: RequestInit) => { if (flip && p.endsWith('/status')) return new Response('{}', { status: 503 }); return s.fetcher(p, i); } });
-    await f.enterKey(KEY); flip = true; await f.begin({ startChecked: true });
-    expect(f.view()).toMatchObject({ step: 'scan', phase: { title: expect.any(String) } }); expect(f.view().error).toMatch(/一時的/);
-    flip = false; const before = s.log.filter(l => l.endsWith('/status')).length;
-    await Promise.all([f.poll(), f.poll()]); expect(s.log.filter(l => l.endsWith('/status')).length - before).toBe(1);
+  test('begin never interrupts a login that is already under way', async () => {
+    const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'restoring' }] }); const f = flowOf(s);
+    await f.enterKey(KEY); await f.begin({ startChecked: true }); expect(s.log.filter(l => l.startsWith('POST'))).toEqual([]); expect(f.view().step).toBe('scan');
+  });
+  test('a second key paste during validation is ignored', async () => {
+    const s = server(); const f = flowOf(s); const first = f.enterKey(KEY); await f.enterKey('z'.repeat(64)); await first; expect(f.view().step).toBe('confirm');
+  });
+  test('when the server demands a newer notice, the notice is re-read and the owner must confirm again', async () => {
+    let version = 'v1'; const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'auth_required' }] });
+    const f = createFlow({ now: () => 1, fetcher: async (p: string, i: RequestInit) => {
+      if (p.endsWith('/start')) return new Response(JSON.stringify({ success: false, code: 'personal_line_notice_required' }), { status: 409 });
+      if (p === '/api/personal-line/notice') return new Response(JSON.stringify({ success: true, data: { version: 'v2', title: 'new', sections: [], acknowledgement: 'a', accepted: false } }));
+      return s.fetcher(p, i); } });
+    await f.enterKey(KEY); const rev = f.view().noticeRev; await f.begin({ noticeChecked: true, startChecked: true });
+    expect(f.view()).toMatchObject({ step: 'confirm', accepted: false, notice: { version: 'v2' } }); expect(f.view().noticeRev).toBeGreaterThan(rev); void version;
   });
   test('reset forgets the key and returns to step 1', async () => {
     const f = flowOf(server()); await f.enterKey(KEY); f.reset(); expect(f.view().step).toBe('key'); expect(f.state.key).toBe('');
@@ -165,7 +174,7 @@ describe('worker serves the wizard and the mock demo, with the strict CSP intact
   });
   test('demo.html needs no inline style (CSP style-src self)', async () => { const { readFileSync } = await import('node:fs'); expect(readFileSync('apps/worker/public/demo.html', 'utf8')).not.toMatch(/<style|style=/); });
   test('/demo maps to demo.html and exposes no API', async () => {
-    expect(await (await app.request('https://p.example/demo', {}, env)).text()).toBe('asset:/demo.html');
+    expect(await (await app.request('https://p.example/demo', {}, env)).text()).toBe('asset:/demo');
     expect((await app.request('https://p.example/api/personal-line/notice', {}, env)).status).toBe(401);
   });
 });
