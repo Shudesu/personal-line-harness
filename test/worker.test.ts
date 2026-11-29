@@ -8,7 +8,7 @@ const dbs: InstanceType<typeof DatabaseSync>[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
 function fixture() {
   const sql = new DatabaseSync(':memory:'); dbs.push(sql);
-  for (const name of ['0001_conversations.sql', '0002_managed.sql', '0003_automation.sql', '0004_personal_line_consents.sql']) sql.exec(readFileSync('apps/worker/migrations/' + name, 'utf8'));
+  for (const name of ['0001_conversations.sql', '0002_managed.sql', '0003_automation.sql', '0004_personal_line_consents.sql', '0005_multi_connection.sql']) sql.exec(readFileSync('apps/worker/migrations/' + name, 'utf8'));
   const db = { prepare(query: string) { let args: any[] = []; const stmt = { bind(...values: any[]) { args = values; return stmt; }, async first() { return sql.prepare(query).get(...args) ?? null; }, async all() { return { results: sql.prepare(query).all(...args) }; }, async run() { const r = sql.prepare(query).run(...args); return { meta: { changes: Number(r.changes) } }; } }; return stmt; }, async batch(statements: any[]) { sql.exec('BEGIN'); try { const out = []; for (const s of statements) out.push(await s.run()); sql.exec('COMMIT'); return out; } catch (e) { sql.exec('ROLLBACK'); throw e; } } };
   const env: any = { ADMIN_API_KEY: key, DB: db, OPENCHAT_AUTOMATION_ENABLED: 'false' };
   const call = (path: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}) => app.request('https://personal.example' + path, { method, headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, env);
@@ -66,4 +66,33 @@ test('connection creation and QR login require explicit current notice acceptanc
  await x.call('/api/personal-line/consent','POST',{version:notice.data.version,accepted:true});
  expect(x.sql.prepare('SELECT count(*) n FROM personal_line_consents').get()?.n).toBe(1);
  const result: any = await (await x.call('/api/openchat/managed/connectors', 'POST', {name:'Fixture'})).json(); expect(result.code).not.toBe('personal_line_notice_required');
+});
+
+test('adding another personal LINE account: capped, idempotent per request key, concurrent-safe, and the old single-account call is unchanged', async () => {
+  const x = fixture(); Object.assign(x.env, { OPENCHAT_MANAGED_URL: 'https://manager.example', OPENCHAT_MANAGED_SECRET: 's'.repeat(32), OPENCHAT_TENANT_ID: 'tenant1', OPENCHAT_MAX_CONNECTIONS: '3' });
+  const notice: any = await (await x.call('/api/personal-line/notice')).json(); await x.call('/api/personal-line/consent', 'POST', { version: notice.data.version, accepted: true });
+  const count = () => Number(x.sql.prepare("SELECT count(*) n FROM openchat_connectors WHERE mode='managed' AND enabled=1").get()?.n);
+  const k = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+  const add = (n: number, name = 'A') => x.call('/api/openchat/managed/connectors', 'POST', { name, additional: true, requestKey: k(n) });
+  expect((await (await x.call('/api/openchat/hosting')).json() as any).data.maxConnections).toBe(3);
+  // The legacy call (MCP, retries) never creates a second account.
+  const first: any = await (await x.call('/api/openchat/managed/connectors', 'POST', { name: 'one' })).json(); expect(count()).toBe(1);
+  expect((await (await x.call('/api/openchat/managed/connectors', 'POST', { name: 'again' })).json() as any).data.id).toBe(first.data.id); expect(count()).toBe(1);
+  // additional: needs a well-formed one-time key
+  expect((await x.call('/api/openchat/managed/connectors', 'POST', { name: 'A', additional: true })).status).toBe(400);
+  expect((await x.call('/api/openchat/managed/connectors', 'POST', { name: 'A', additional: true, requestKey: 'not-a-uuid' })).status).toBe(400);
+  const second: any = await (await add(1)).json(); expect(second.data.id).toBe(k(1)); expect(count()).toBe(2);
+  expect((await (await add(1)).json() as any).data.id).toBe(k(1)); expect(count()).toBe(2); // double click / retry: same connection
+  expect((await (await x.call('/api/openchat/managed/connectors', 'POST', { name: 'x' })).json() as any).data.id).toBe(first.data.id);
+  // the token is stored encrypted, bound to the connection id, and never returned
+  expect(JSON.stringify(second)).not.toMatch(/oc_[a-f0-9]{64}/); expect(String(x.sql.prepare('SELECT managed_token t FROM openchat_connectors WHERE id=?').get(k(1))?.t)).not.toMatch(/oc_/);
+  // three at once at limit-1 → exactly one wins
+  const race = await Promise.all([add(2), add(3), add(4)]); expect(race.map(r => r.status).sort()).toEqual([200, 409, 409]); expect(count()).toBe(3);
+  const denied: any = await race.find(r => r.status === 409)!.json(); expect(denied).toMatchObject({ success: false, code: 'connection_limit', limit: 3, count: 3 }); expect(denied.error).toMatch(/3件まで/);
+  // revoking frees a slot; a revoked key cannot be reused to resurrect it
+  x.sql.prepare('UPDATE openchat_connectors SET enabled=0 WHERE id=?').run(k(1)); expect(count()).toBe(2);
+  const reused: any = await (await add(1)).json(); expect(reused.code).toBe('request_reused'); expect(count()).toBe(2);
+  expect((await add(5)).status).toBe(200); expect(count()).toBe(3);
+  // the notice gate still applies to additional accounts
+  x.sql.prepare('DELETE FROM personal_line_consents').run(); const gated: any = await (await add(6)).json(); expect(gated.code).toBe('personal_line_notice_required');
 });

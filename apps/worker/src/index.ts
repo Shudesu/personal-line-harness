@@ -7,7 +7,7 @@ export type Env = {
   Bindings: {
     DB: D1Database; IMAGES: R2Bucket; ASSETS: Fetcher; ADMIN_API_KEY: string;
     OPENCHAT_MANAGED_URL?: string; OPENCHAT_MANAGED_SECRET?: string; OPENCHAT_TENANT_ID?: string;
-    OPENCHAT_AUTOMATION_ENABLED?: string; OPENCHAT_AI_URL?: string;
+    OPENCHAT_AUTOMATION_ENABLED?: string; OPENCHAT_MAX_CONNECTIONS?: string; OPENCHAT_AI_URL?: string;
   };
   Variables: { staff: { id: string; name: string; role: 'owner' | 'admin' | 'staff' } };
 };
@@ -42,8 +42,10 @@ app.route('/', openchatAutomation);
 app.route('/', openchat);
 app.get('/console/personal', c => c.env.ASSETS.fetch(new Request(new URL('/', c.req.url), c.req.raw)));
 app.get('/', c => c.redirect('/console/personal', 302));
-app.get('/setup.js', c => c.env.ASSETS.fetch(c.req.raw));
-app.get('/style.css', c => c.env.ASSETS.fetch(c.req.raw));
+// Static assets of the connection wizard. /demo runs the same wizard against an in-browser mock, never the real API.
+for (const asset of ['/setup.js', '/wizard.js', '/connect-flow.js', '/style.css', '/demo.js', '/demo-qr.js']) app.get(asset, c => c.env.ASSETS.fetch(c.req.raw));
+// Pass /demo through unchanged: Assets serves demo.html there and redirects /demo.html back to /demo (rewriting would loop).
+app.get('/demo', c => c.env.ASSETS.fetch(c.req.raw));
 app.notFound(c => c.json({ success: false, error: 'Not found' }, 404));
 app.onError((_e, c) => c.json({ success: false, error: 'Request failed; inspect state before recovery' }, 503));
 export default app;
