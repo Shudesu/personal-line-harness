@@ -95,13 +95,14 @@ describe('createFlow end to end against a fake API', () => {
   });
   test('returning owner who already confirmed does not tick the notice again', async () => {
     const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'auth_required' }, { phase: 'awaiting_qr' }] }); const f = flowOf(s);
-    await f.enterKey(KEY); expect(f.view().accepted).toBe(true);
-    await f.begin({ startChecked: true }); expect(f.view().step).toBe('scan');
+    await f.enterKey(KEY); expect(f.view().accepted).toBe(true); expect(f.view().step).toBe('list');
+    await f.reconnect('c1'); expect(f.view().step).toBe('scan');
     expect(s.log).not.toContain('POST /api/personal-line/consent'); expect(s.log).not.toContain('POST /api/openchat/managed/connectors');
   });
-  test('already connected: skips straight to done and never asks for QR', async () => {
+  test('already connected: shows the list as healthy, opens to done, and never asks for QR', async () => {
     const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'connected', accountName: 'A', metrics: { lastSuccessAt: 1 } }] }); const f = flowOf(s);
-    await f.enterKey(KEY); expect(f.view().step).toBe('done'); expect(f.view().prompt).toBe(AI_PROMPT);
+    await f.enterKey(KEY); expect(f.view().step).toBe('list'); expect(f.view().connections[0].summary).toMatchObject({ tone: 'success', cta: { id: 'open' } });
+    await f.open('c1'); expect(f.view().step).toBe('done'); expect(f.view().prompt).toBe(AI_PROMPT);
     expect(s.log.some(l => l.endsWith('/login'))).toBe(false);
   });
   test('wrong key: stays on step 1 with a Japanese reason and forgets the key', async () => {
@@ -118,7 +119,7 @@ describe('createFlow end to end against a fake API', () => {
   });
   test('notice-required answer from the server sends the owner back to the confirm step', async () => {
     const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'auth_required' }], fail: { 'POST /api/openchat/managed/connectors/c1/start': { status: 409, body: { success: false, code: 'personal_line_notice_required' } } } });
-    const f = flowOf(s); await f.enterKey(KEY); await f.begin({ startChecked: true });
+    const f = flowOf(s); await f.enterKey(KEY); await f.reconnect('c1');
     expect(f.view()).toMatchObject({ step: 'confirm' });
   });
   test('self-host without a managed service is reported up front', async () => {
@@ -133,14 +134,14 @@ describe('createFlow end to end against a fake API', () => {
   });
   test('first sync: waits, then flags a stall from when this page saw the login (not runtime boot), and keeps watching', async () => {
     let t = 5_000_000; const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'connected', metrics: { startedAt: 1 }, errorCode: 'PERSONAL_SYNC_UNAVAILABLE' }] });
-    const f = flowOf(s, () => t); await f.enterKey(KEY);
+    const f = flowOf(s, () => t); await f.enterKey(KEY); await f.open('c1');
     expect(f.view().phase.title).toMatch(/最初の同期/); expect(f.view().polling).toBe(true);
     t += FIRST_SYNC_GRACE_MS + 1; await f.poll();
     expect(f.view().phase).toMatchObject({ tone: 'warn', syncWatch: true, action: null }); expect(f.view().polling).toBe(true); expect(f.view().phase.body).toMatch(/LINEから会話を取得できません/);
   });
   test('begin never interrupts a login that is already under way', async () => {
     const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'restoring' }] }); const f = flowOf(s);
-    await f.enterKey(KEY); await f.begin({ startChecked: true }); expect(s.log.filter(l => l.startsWith('POST'))).toEqual([]); expect(f.view().step).toBe('scan');
+    await f.enterKey(KEY); await f.reconnect('c1'); expect(s.log.filter(l => l.startsWith('POST'))).toEqual([]); expect(f.view().step).toBe('scan');
   });
   test('a second key paste during validation is ignored', async () => {
     const s = server(); const f = flowOf(s); const first = f.enterKey(KEY); await f.enterKey('z'.repeat(64)); await first; expect(f.view().step).toBe('confirm');
@@ -151,12 +152,12 @@ describe('createFlow end to end against a fake API', () => {
       if (p.endsWith('/start')) return new Response(JSON.stringify({ success: false, code: 'personal_line_notice_required' }), { status: 409 });
       if (p === '/api/personal-line/notice') return new Response(JSON.stringify({ success: true, data: { version: 'v2', title: 'new', sections: [], acknowledgement: 'a', accepted: false } }));
       return s.fetcher(p, i); } });
-    await f.enterKey(KEY); const rev = f.view().noticeRev; await f.begin({ noticeChecked: true, startChecked: true });
+    await f.enterKey(KEY); const rev = f.view().noticeRev; await f.reconnect('c1');
     expect(f.view()).toMatchObject({ step: 'confirm', accepted: false, notice: { version: 'v2' } }); expect(f.view().noticeRev).toBeGreaterThan(rev); void version;
   });
   test('a saved session that is restoring after start is not forced into a QR login', async () => {
     const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'connection_error', errorCode: 'HARNESS_UNAVAILABLE' }, { phase: 'connection_error' }, { phase: 'restoring' }] }); const f = flowOf(s);
-    await f.enterKey(KEY); await f.begin({ startChecked: true });
+    await f.enterKey(KEY); await f.reconnect('c1');
     expect(s.log.filter(l => l.startsWith('POST'))).toEqual(['POST /api/openchat/managed/connectors/c1/start']); expect(f.view().phase.polling).toBe(true);
   });
   test('consent rejected for an outdated version reloads the notice and clears the confirmation', async () => {
@@ -172,13 +173,13 @@ describe('createFlow end to end against a fake API', () => {
     let release: () => void = () => {}; const gate = new Promise<void>(r => { release = r; });
     const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'connected', accountName: 'LATE', metrics: { lastSuccessAt: 1 } }] });
     let hold = false; const f = createFlow({ now: () => 1, fetcher: async (p: string, i: RequestInit) => { if (hold && p.endsWith('/status')) await gate; return s.fetcher(p, i); } });
-    await f.enterKey(KEY); expect(f.view().step).toBe('done'); hold = true;
+    await f.enterKey(KEY); await f.open('c1'); expect(f.view().step).toBe('done'); hold = true;
     const pending = f.poll(); await Promise.resolve(); f.reset(); release(); await pending;
     expect(f.view().step).toBe('key'); expect(JSON.stringify(f.view())).not.toContain('LATE');
   });
   test('connection_error keeps being watched, slowly, beyond the two-minute QR window', async () => {
     let t = 0; const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'connection_error', errorCode: 'HARNESS_UNAVAILABLE' }] });
-    const f = flowOf(s, () => t); await f.enterKey(KEY); await f.begin({ startChecked: true }); t += 600_000; await f.poll();
+    const f = flowOf(s, () => t); await f.enterKey(KEY); await f.reconnect('c1'); t += 600_000; await f.poll();
     expect(f.view().polling).toBe(true); expect(f.view().phase.pollMs).toBe(10000);
   });
   test('reset forgets the key and returns to step 1', async () => {

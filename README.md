@@ -46,7 +46,7 @@ node scripts/configure.mjs \
   --bucket personal-line-harness-media
 ```
 
-4. 空の専用DBに、このリポジトリの4つのmigrationだけを適用します。
+4. 空の専用DBに、このリポジトリの5つのmigration（0005は複数LINEアカウント対応。既存環境は上のコマンドで追加適用）だけを適用します。
 
 ```sh
 npx wrangler d1 migrations apply personal-line-harness --remote --config apps/worker/wrangler.jsonc

@@ -6,15 +6,17 @@ const NOTICE = { version: 'demo', title: '個人LINE連携の注意事項・責�
 const KEY = 'a'.repeat(64);
 const min = n => n * 60000;
 
+const OK_STATUS = { phase: 'connected', roomCount: 0, metrics: { lastSuccessAt: 1, startedAt: -min(5) } };
+const conn = (id, name, account, base) => ({ id, name, account, base });
 // Each scenario: how the mock server answers. `auto` = press the confirm button for the visitor.
 const SCENARIOS = [
-  { id: 'journey', label: '通しで体験', auto: false, accepted: false, rows: [], journey: true },
+  { id: 'journey', label: '通しで体験', auto: false, accepted: false, conns: [], journey: true },
   { id: 'key-empty', label: '1 キー未入力', noKey: true },
   { id: 'key-bad', label: '1 キーが違う', deny: true },
   { id: 'key-short', label: '1 キーが短い', keyText: 'abc123' },
-  { id: 'confirm-first', label: '2 初回（確認前）', accepted: false, rows: [] },
-  { id: 'confirm-again', label: '2 確認済み・再接続', accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], status: { phase: 'auth_required', errorCode: 'LOGGED_OUT' } },
-  { id: 'unavailable', label: '2 QR接続が無効', accepted: false, rows: [], hosting: { managedAvailable: false } },
+  { id: 'confirm-first', label: '2 初回（確認前）', accepted: false, conns: [] },
+  { id: 'confirm-again', label: '2 認証切れ（一覧から再接続）', accepted: true, status: { phase: 'auth_required', errorCode: 'LOGGED_OUT' } },
+  { id: 'unavailable', label: '2 QR接続が無効', accepted: false, conns: [], hosting: { managedAvailable: false } },
   { id: 'preparing', label: '3 準備中', auto: true, status: { phase: 'authenticating' } },
   { id: 'qr', label: '3 QR表示', auto: true, status: { phase: 'awaiting_qr', qrImage: DEMO_QR, expiresIn: 95000 } },
   { id: 'pin', label: '3 確認番号', auto: true, status: { phase: 'awaiting_pin', pin: '4821', expiresIn: 80000 } },
@@ -26,23 +28,31 @@ const SCENARIOS = [
   { id: 'error', label: '3 接続エラー', auto: true, status: { phase: 'connection_error', errorCode: 'HARNESS_UNAVAILABLE' } },
   { id: 'server', label: '3 サーバー障害', auto: true, status: { phase: 'auth_required' }, failStart: 503 },
   { id: 'done', label: '4 完了', auto: true, status: { phase: 'connected', accountName: 'サンプル太郎', roomCount: 0, metrics: { lastSuccessAt: 1, startedAt: -min(5) } } },
+  { id: 'multi', label: '5 一覧（3アカウント）', conns: [conn('c1', 'LINEアカウント 1', 'サンプル太郎', OK_STATUS), conn('c2', 'LINEアカウント 2', 'サンプル花子', { phase: 'stopped' }), conn('c3', 'LINEアカウント 3', 'サンプル次郎', { phase: 'auth_required', errorCode: 'LOGGED_OUT' })], limit: 5 },
+  { id: 'add-second', label: '5 2件目を追加（通し）', conns: [conn('c1', 'LINEアカウント 1', 'サンプル太郎', OK_STATUS)], limit: 5, newAccount: 'サンプル花子' },
+  { id: 'reconnect-stopped', label: '5 停止中→再接続→同期再開', conns: [conn('c1', 'LINEアカウント 1', 'サンプル太郎', { phase: 'stopped' })], limit: 5 },
+  { id: 'reconnect-stalled', label: '5 同期停止→同期を再開', conns: [conn('c1', 'LINEアカウント 1', 'サンプル太郎', { phase: 'connected', errorCode: 'PERSONAL_SYNC_UNAVAILABLE', metrics: { startedAt: -min(10) } })], limit: 5 },
+  { id: 'limit', label: '5 上限に達している', conns: [1, 2, 3, 4, 5].map(n => conn('c' + n, 'LINEアカウント ' + n, 'サンプル' + n, OK_STATUS)), limit: 5 },
+  { id: 'limit-server', label: '5 追加がサーバーで拒否', conns: [conn('c1', 'LINEアカウント 1', 'サンプル太郎', OK_STATUS), conn('c2', 'LINEアカウント 2', 'サンプル花子', OK_STATUS)], serverLimit: 2 },
 ];
 
 function mockFetch(sc, t0) {
-  let accepted = sc.accepted ?? true; let rows = sc.rows ?? [{ id: 'c1', mode: 'managed', enabled: 1 }]; let loginAt = 0;
+  let accepted = sc.accepted ?? true; let created = 0;
+  const conns = (sc.conns ?? (sc.journey ? [] : [conn('c1', 'LINEアカウント 1', 'サンプル太郎', sc.status)])).map(c => ({ ...c }));
   const json = (status, body) => Promise.resolve(new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
   const ok = data => json(200, { success: true, data });
-  const status = () => {
+  const find = path => conns.find(c => path.includes('/connectors/' + c.id + '/'));
+  const status = c => {
     const now = Date.now();
-    if (sc.journey) {
-      const e = now - loginAt;
+    if (c.loginAt && !sc.auto) { // after a (re)login the account walks QR → PIN → first sync → synced
+      const e = now - c.loginAt;
       if (e < 2000) return { phase: 'authenticating' };
-      if (e < 9000) return { phase: 'awaiting_qr', qrImage: DEMO_QR, expiresAt: loginAt + 95000 };
-      if (e < 16000) return { phase: 'awaiting_pin', pin: '4821', expiresAt: loginAt + 95000 };
-      if (e < 21000) return { phase: 'connected', accountName: 'サンプル太郎', metrics: { startedAt: loginAt + 16000 } };
-      return { phase: 'connected', accountName: 'サンプル太郎', roomCount: 0, metrics: { startedAt: loginAt + 16000, lastSuccessAt: now } };
+      if (e < 9000) return { phase: 'awaiting_qr', qrImage: DEMO_QR, expiresAt: c.loginAt + 95000 };
+      if (e < 16000) return { phase: 'awaiting_pin', pin: '4821', expiresAt: c.loginAt + 95000 };
+      if (e < 21000) return { phase: 'connected', accountName: c.account, metrics: { startedAt: c.loginAt + 16000 } };
+      return { phase: 'connected', accountName: c.account, roomCount: 0, metrics: { startedAt: c.loginAt + 16000, lastSuccessAt: now } };
     }
-    const s = { ...sc.status }; if (s.metrics?.startedAt <= 0) s.metrics = { ...s.metrics, startedAt: now + s.metrics.startedAt };
+    const s = { ...c.base, ...(c.base?.phase === 'connected' ? { accountName: c.account } : {}) }; if (s.metrics?.startedAt <= 0) s.metrics = { ...s.metrics, startedAt: now + s.metrics.startedAt };
     if (s.metrics?.lastSuccessAt) s.metrics = { ...s.metrics, lastSuccessAt: now - 1000 };
     if (s.expiresIn) s.expiresAt = now + s.expiresIn; delete s.expiresIn; return s;
   };
@@ -51,12 +61,20 @@ function mockFetch(sc, t0) {
     if (sc.deny) return json(401, { success: false, error: 'Unauthorized' });
     if (path === '/api/personal-line/notice') return ok({ ...NOTICE, accepted });
     if (path === '/api/personal-line/consent') { accepted = true; return ok({ accepted: true }); }
-    if (path === '/api/openchat/hosting') return ok({ managedAvailable: true, ...sc.hosting });
-    if (path === '/api/openchat/connectors') return ok(rows);
-    if (path === '/api/openchat/managed/connectors' && method === 'POST') { rows = [{ id: 'c1', mode: 'managed', enabled: 1 }]; return ok({ id: 'c1' }); }
+    if (path === '/api/openchat/hosting') return ok({ managedAvailable: true, ...(sc.limit ? { maxConnections: sc.limit } : {}), ...sc.hosting });
+    if (path === '/api/openchat/connectors') return ok(conns.map(c => ({ id: c.id, name: c.name, mode: 'managed', enabled: 1, account_name: c.account })));
+    if (path === '/api/openchat/managed/connectors' && method === 'POST') {
+      const body = JSON.parse(init.body || '{}');
+      if (body.additional && !/^[0-9a-f-]{36}$/.test(body.requestKey || '')) return json(400, { success: false });
+      const again = body.additional && conns.find(c => c.id === body.requestKey); if (again) return ok({ id: again.id });
+      if (sc.serverLimit && conns.length >= sc.serverLimit) return json(409, { success: false, code: 'connection_limit', limit: sc.serverLimit, count: conns.length });
+      if (!body.additional && conns.length) return ok({ id: conns[0].id }); // the old single-account behaviour
+      const id = body.additional ? body.requestKey : 'c' + (++created + conns.length); conns.push(conn(id, body.name, sc.newAccount ?? 'サンプル花子', null)); return ok({ id });
+    }
+    const c = find(path); if (!c) return json(404, { success: false });
     if (path.endsWith('/start')) return sc.failStart ? json(sc.failStart, { success: false }) : ok({ phase: 'booting' });
-    if (path.endsWith('/login')) { loginAt = Date.now(); return ok({ phase: 'authenticating' }); }
-    if (path.endsWith('/status')) return (!loginAt && !sc.status && !sc.journey) || (sc.journey && !loginAt) ? json(500, { success: false }) : ok(status());
+    if (path.endsWith('/login')) { c.loginAt = Date.now(); return ok({ phase: 'authenticating' }); }
+    if (path.endsWith('/status')) return !c.loginAt && !c.base ? json(500, { success: false }) : ok(status(c));
     return json(404, { success: false });
   };
 }
@@ -70,7 +88,7 @@ function select(id) {
   const root = document.getElementById('app');
   skew = 0;
   const mounted = current = mountWizard(root, { fetcher: mockFetch(sc), now: () => Date.now() + skew, initialKey: '' });
-  const feed = async text => { await mounted.flow.enterKey(text); if (current !== mounted) return; if (sc.auto) await mounted.flow.begin({ noticeChecked: true, startChecked: true });
+  const feed = async text => { await mounted.flow.enterKey(text); if (current !== mounted) return; if (sc.auto) { if (mounted.flow.state.connections.length) await mounted.flow.reconnect(mounted.flow.state.connections[0].id); else await mounted.flow.begin({ noticeChecked: true, startChecked: true }); }
     if (current === mounted && sc.skewAfter) { skew = sc.skewAfter; await mounted.flow.poll(); } }; // skewAfter fast-forwards the page clock to show a stalled first sync
   if (sc.keyText) feed(sc.keyText);
   else if (!sc.noKey && id !== 'journey') feed(KEY);

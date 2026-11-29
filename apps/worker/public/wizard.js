@@ -24,12 +24,13 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     const wanted = !dead && view?.polling && !document.hidden && !view.busy;
     if (!wanted) { clearTimeout(timer); timer = null; return; }
     if (timer) return; // the per-second countdown re-render must not keep resetting the poll timer
-    timer = setTimeout(() => { timer = null; flow.poll(); }, view.phase?.pollMs ?? 3000);
+    timer = setTimeout(() => { timer = null; flow.poll(); }, view.pollMs ?? view.phase?.pollMs ?? 3000);
   }
   const onVisible = () => { if (document.hidden) { clearTimeout(timer); timer = null; if (view) render(); } else flow.poll(); }; // hide QR/PIN at once, re-fetch when visible again
   document.addEventListener('visibilitychange', onVisible);
 
   function stepper() {
+    if (!view.stepper.length) return null;
     return el('ol', { class: 'stepper', 'aria-label': '進み具合' }, view.stepper.map((s, i) =>
       el('li', { class: 'st-' + s.state, 'aria-current': s.state === 'current' ? 'step' : false }, el('b', {}, s.state === 'done' ? '✓' : String(i + 1)), el('span', {}, s.label))));
   }
@@ -50,6 +51,25 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
         el('p', { class: 'hint' }, 'ファイルごと・行ごと貼っても、キーの部分だけを自動で取り出します。')));
   }
 
+  const back = label => view.canGoBack ? el('button', { class: 'ghost', disabled: view.busy, onclick: () => flow.backToList() }, label) : null;
+
+  function listStep() {
+    const cards = view.connections.map((c, i) => {
+      const sm = c.summary;
+      const main = sm.cta.id === 'reconnect' ? el('button', { class: 'primary', disabled: view.busy, onclick: () => flow.reconnect(c.id, { force: sm.label === '同期が止まっています' }) }, sm.cta.label)
+        : el('button', { class: 'ghost', disabled: view.busy, onclick: () => flow.open(c.id) }, sm.cta.label);
+      return el('li', { class: 'conn tone-' + sm.tone, 'data-conn': c.id },
+        el('div', { class: 'conn-head' }, el('b', {}, c.accountName || c.name || 'LINEアカウント ' + (i + 1)), el('span', { class: 'badge ' + sm.tone }, sm.label)),
+        el('p', { class: 'msg ' + sm.tone }, sm.reason), el('div', { class: 'actions' }, main));
+    });
+    const room = view.limit != null ? `（${view.connections.length} / ${view.limit}）` : '';
+    const add = el('button', { id: 'add-account', class: view.atLimit ? 'ghost' : 'primary', disabled: view.busy, 'aria-describedby': 'add-note', onclick: () => flow.addAccount() }, '＋ 別のLINEアカウントを追加');
+    return el('div', {}, el('h2', {}, '接続しているLINEアカウント ' + room), err(), el('ul', { class: 'conns' }, cards),
+      el('div', { class: 'actions' }, add),
+      el('p', { id: 'add-note', class: 'hint' }, view.atLimit ? `上限（${view.limit}件）に達しています。使っていない接続を削除すると追加できます。` : '追加するアカウントも、同じ手順（確認→QR→番号）で接続します。いま接続中のアカウントには影響しません。'),
+      el('div', { class: 'actions' }, el('button', { class: 'ghost', onclick: () => flow.reset() }, 'キーを消して終了')));
+  }
+
   function confirmStep() {
     if (view.noticeRev !== noticeRev) { noticeRev = view.noticeRev; draft.notice = false; draft.start = false; } // a new notice version needs a fresh confirmation
     const notice = view.notice;
@@ -57,7 +77,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     const go = el('button', { id: 'begin', class: 'primary', onclick: () => flow.begin({ noticeChecked: draft.notice, startChecked: draft.start }) }, view.accepted ? 'QRを表示する' : '確認して、QRを表示する');
     const update = () => { go.disabled = view.busy || view.managedUnavailable || !((view.accepted || draft.notice) && draft.start); };
     update();
-    return el('div', {}, el('h2', {}, '始める前に、2つだけ確認してください'),
+    return el('div', {}, el('h2', {}, view.adding ? `「${view.addName}」を追加します。確認してください` : '始める前に、2つだけ確認してください'),
       view.managedUnavailable ? el('p', { class: 'msg error', role: 'alert' }, 'この環境では、QR接続がまだ有効になっていません。管理者設定（OPENCHAT_MANAGED_URL と OPENCHAT_MANAGED_SECRET）を確認してください。') : null,
       el('ul', { class: 'facts' },
         el('li', {}, '公式のAPIではなく「iPad方式」でログインします。'),
@@ -67,7 +87,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
         (notice?.sections ?? []).map(s => [el('h3', {}, s.title), el('p', {}, s.text)])),
       view.accepted ? null : box('notice-agree', notice?.acknowledgement ?? '注意事項を確認しました。', 'notice'),
       box('start-agree', '自分のアカウントの接続を開始します。保存済みの連携対象があれば、同期を再開することを確認しました。', 'start'),
-      el('div', { class: 'actions' }, go), err());
+      el('div', { class: 'actions' }, go, back('一覧に戻る')), err());
   }
 
   function scanStep() {
@@ -80,6 +100,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     const actions = [];
     if (p.action) actions.push(el('button', { class: 'primary', disabled: view.busy, onclick: () => (p.action.id === 'refresh' ? flow.poll() : flow.retry()) }, p.action.label));
     if (!view.polling) actions.push(el('button', { class: 'ghost', disabled: view.busy, onclick: () => flow.poll() }, '状態を確認'));
+    if (view.canGoBack) actions.push(back('一覧に戻る'));
     return el('div', { class: p.qr || p.pin ? 'split' : '' }, el('div', {}, pieces, actions.length ? el('div', { class: 'actions' }, actions) : null, err()),
       p.qr || p.pin ? el('aside', { class: 'help' }, el('h3', {}, '読み取り方'), mediaSlot('scan'),
         el('ol', {}, el('li', {}, 'スマホでLINEを開く'), el('li', {}, 'ホーム → 友だち追加 → QRコード'), el('li', {}, 'この画面のQRを読み取る'), el('li', {}, '番号が出たらスマホに入力')),
@@ -93,7 +114,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
       el('p', {}, '次にやることは1つだけです。使っているAI（Claudeなど）に、こう話しかけてください。'),
       el('div', { class: 'prompt' }, el('q', {}, view.prompt), copy),
       el('p', { class: 'hint' }, '連携する会話はAIが候補を出すので、その中から選びます。送信は、宛先と本文を確認して承認したときだけ行われます。'),
-      el('div', { class: 'actions' }, el('button', { class: 'ghost', onclick: () => flow.reset() }, 'キーを消して終了')));
+      el('div', { class: 'actions' }, el('button', { id: 'to-list', class: 'primary', disabled: view.busy, onclick: () => flow.backToList() }, '接続一覧へ（別のアカウントを追加）'), el('button', { class: 'ghost', onclick: () => flow.reset() }, 'キーを消して終了')));
   }
 
   function render() {
@@ -103,8 +124,8 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     const visible = !document.hidden;
     view.stateQr = visible && st?.phase === 'awaiting_qr' && typeof st.qrImage === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(st.qrImage) && st.qrImage.length < 200000 ? st.qrImage : null;
     view.statePin = visible && st?.phase === 'awaiting_pin' && /^\d{4,12}$/.test(String(st.pin)) ? String(st.pin) : null;
-    const body = view.step === 'key' ? keyStep() : view.step === 'confirm' ? confirmStep() : view.step === 'scan' ? scanStep() : doneStep();
-    root.replaceChildren(stepper(), el('section', { class: 'card', 'data-step': view.step }, body));
+    const body = view.step === 'key' ? keyStep() : view.step === 'list' ? listStep() : view.step === 'confirm' ? confirmStep() : view.step === 'scan' ? scanStep() : doneStep();
+    root.replaceChildren(...[stepper(), el('section', { class: 'card', 'data-step': view.step }, body)].filter(Boolean));
     schedule();
   }
   clearInterval(tick);
