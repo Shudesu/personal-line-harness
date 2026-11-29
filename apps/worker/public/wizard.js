@@ -3,7 +3,7 @@ import { createFlow, GUIDE_MEDIA } from './connect-flow.js';
 const el = (tag, attrs = {}, ...kids) => {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) { if (v === false || v == null) continue; if (k === 'class') node.className = v; else if (k.startsWith('on')) node.addEventListener(k.slice(2), v); else node.setAttribute(k, v === true ? '' : v); }
-  node.append(...kids.flat().filter(x => x != null && x !== false));
+  node.append(...kids.flat(Infinity).filter(x => x != null && x !== false));
   return node;
 };
 
@@ -42,7 +42,7 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     input.addEventListener('paste', () => setTimeout(check, 0));
     input.addEventListener('change', () => { if (input.value) check(); });
     return el('div', { class: 'split' },
-      el('div', {}, el('h2', {}, '管理キーを貼り付けてください'),
+      el('div', {}, el('h2', {}, '管理キーを貼り付けてください'), view.error ? el('p', { class: 'msg error', role: 'alert' }, view.error) : null,
         el('label', { for: 'key' }, '管理キー（ADMIN_API_KEY）'), input,
         el('p', { id: 'key-msg', class: 'msg ' + (view.keyIssue ? 'error' : 'hint'), role: 'status' }, view.busy ? '確認しています…' : view.keyIssue ? view.keyIssue.message : 'キーはこの画面のメモリだけで保持します。AIとの会話には貼り付けないでください。')),
       el('aside', { class: 'help' }, el('h3', {}, 'どこにある？'), mediaSlot('key'),
@@ -77,8 +77,8 @@ export function mountWizard(root, { fetcher = fetch.bind(globalThis), now = () =
     if (typeof p.countdown === 'number') pieces.push(el('p', { class: 'hint' }, `あと ${p.countdown} 秒で期限切れ。切れてもやり直せます。`));
     if (p.detail) pieces.push(el('p', { class: 'hint' }, 'エラーコード: ', el('code', {}, p.detail)));
     const actions = [];
-    if (p.action) actions.push(el('button', { class: 'primary', onclick: () => (p.action.id === 'restart' ? flow.restart() : p.action.id === 'refresh' ? flow.poll() : flow.retry()) }, p.action.label));
-    if (!view.polling) actions.push(el('button', { class: 'ghost', onclick: () => flow.poll() }, '状態を確認'));
+    if (p.action) actions.push(el('button', { class: 'primary', disabled: view.busy, onclick: () => (p.action.id === 'restart' ? flow.restart() : p.action.id === 'refresh' ? flow.poll() : flow.retry()) }, p.action.label));
+    if (!view.polling) actions.push(el('button', { class: 'ghost', disabled: view.busy, onclick: () => flow.poll() }, '状態を確認'));
     return el('div', { class: p.qr || p.pin ? 'split' : '' }, el('div', {}, pieces, actions.length ? el('div', { class: 'actions' }, actions) : null, err()),
       p.qr || p.pin ? el('aside', { class: 'help' }, el('h3', {}, '読み取り方'), mediaSlot('scan'),
         el('ol', {}, el('li', {}, 'スマホでLINEを開く'), el('li', {}, 'ホーム → 友だち追加 → QRコード'), el('li', {}, 'この画面のQRを読み取る'), el('li', {}, '番号が出たらスマホに入力')),

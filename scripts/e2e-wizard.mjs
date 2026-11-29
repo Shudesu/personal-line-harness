@@ -9,7 +9,10 @@ const dir = process.env.PLAYWRIGHT_DIR; if (!dir) { console.error('Set PLAYWRIGH
 const { chromium } = createRequire(path.resolve(dir) + '/')('playwright');
 const root = path.resolve('apps/worker/public'); const shots = process.argv[2];
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
-const server = http.createServer((q, r) => { const p = q.url.split('?')[0]; const f = p === '/demo' ? '/demo.html' : p; try { r.setHeader('content-type', types[path.extname(f)] ?? 'text/plain'); r.end(fs.readFileSync(path.join(root, f))); } catch { r.statusCode = 404; r.end(); } }).listen(0);
+// Loopback only, known files only, and the same Content-Security-Policy as the Worker so CSP violations show up here.
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const allowed = new Set(fs.readdirSync(root).filter(f => /\.(js|css|html)$/.test(f)));
+const server = http.createServer((q, r) => { const p = q.url.split('?')[0]; const f = p === '/demo' ? 'demo.html' : p.slice(1); if (!allowed.has(f)) { r.statusCode = 404; return r.end(); } r.setHeader('content-type', types[path.extname(f)]); r.setHeader('Content-Security-Policy', CSP); r.end(fs.readFileSync(path.join(root, f))); }).listen(0, '127.0.0.1');
 await new Promise(r => server.on('listening', r));
 const base = `http://127.0.0.1:${server.address().port}/demo`;
 const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
@@ -27,6 +30,7 @@ const expectations = {
   mismatch: '別のLINEアカウント', revoked: '接続が無効', error: 'エラーが出ています', server: '一時的に失敗', done: '次にやることは1つだけ',
 };
 for (const [id, needle] of Object.entries(expectations)) { await open(id); check(`${id}: shows "${needle}"`, (await text()).includes(needle)); await shot(id); }
+check('first-time: the full notice text is rendered, not [object ...]', await (async () => { await open('confirm-first'); const c = await page.locator('details.notice').textContent(); return c.includes('iPad方式で接続します') && !c.includes('[object'); })());
 check('qr: image rendered with alt text', await (async () => { await open('qr'); return (await page.locator('img.qr').count()) === 1; })());
 check('confirm: button disabled until both boxes are ticked', await (async () => { await open('confirm-first'); const b = page.locator('#begin'); const a = await b.isDisabled(); await page.check('#notice-agree'); const m = await b.isDisabled(); await page.check('#start-agree'); return a && m && !(await b.isDisabled()); })());
 check('journey: paste → confirm → QR → PIN → done with one click', await (async () => {

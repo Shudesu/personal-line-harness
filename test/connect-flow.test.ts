@@ -137,6 +137,14 @@ describe('createFlow end to end against a fake API', () => {
     expect(f.view().phase.action.id).toBe('restart'); await f.restart();
     expect(s.log.filter(l => l.startsWith('POST'))).toEqual(['POST /api/openchat/managed/connectors/c1/start']);
   });
+  test('a second action while one is in flight is ignored, and a failed first status still lands on a usable scan screen', async () => {
+    const s = server({ accepted: true, rows: [{ id: 'c1', mode: 'managed', enabled: 1 }], statuses: [{ phase: 'auth_required' }], fail: {} });
+    let flip = false; const f = createFlow({ now: () => 1, fetcher: async (p: string, i: RequestInit) => { if (flip && p.endsWith('/status')) return new Response('{}', { status: 503 }); return s.fetcher(p, i); } });
+    await f.enterKey(KEY); flip = true; await f.begin({ startChecked: true });
+    expect(f.view()).toMatchObject({ step: 'scan', phase: { title: expect.any(String) } }); expect(f.view().error).toMatch(/一時的/);
+    flip = false; const before = s.log.filter(l => l.endsWith('/status')).length;
+    await Promise.all([f.poll(), f.poll()]); expect(s.log.filter(l => l.endsWith('/status')).length - before).toBe(1);
+  });
   test('reset forgets the key and returns to step 1', async () => {
     const f = flowOf(server()); await f.enterKey(KEY); f.reset(); expect(f.view().step).toBe('key'); expect(f.state.key).toBe('');
   });
@@ -148,6 +156,14 @@ describe('worker serves the wizard and the mock demo, with the strict CSP intact
     const r = await app.request('https://p.example' + path, {}, env); expect(r.status).toBe(200); expect(await r.text()).toBe('asset:' + path);
     expect(r.headers.get('Content-Security-Policy')).toContain("script-src 'self'");
   });
+  test('every module/stylesheet the pages import is served by the Worker (run_worker_first would 404 it)', async () => {
+    const { readFileSync } = await import('node:fs'); const dir = 'apps/worker/public/';
+    const refs = new Set<string>();
+    for (const file of ['index.html', 'demo.html', 'setup.js', 'wizard.js', 'demo.js', 'connect-flow.js']) for (const m of readFileSync(dir + file, 'utf8').matchAll(/(?:from\s+|src=|href=)["']\.?\/?([\w.-]+\.(?:js|css))["']/g)) refs.add('/' + m[1]);
+    expect(refs.size).toBeGreaterThanOrEqual(5);
+    for (const path of refs) expect((await app.request('https://p.example' + path, {}, env)).status, path).toBe(200);
+  });
+  test('demo.html needs no inline style (CSP style-src self)', async () => { const { readFileSync } = await import('node:fs'); expect(readFileSync('apps/worker/public/demo.html', 'utf8')).not.toMatch(/<style|style=/); });
   test('/demo maps to demo.html and exposes no API', async () => {
     expect(await (await app.request('https://p.example/demo', {}, env)).text()).toBe('asset:/demo.html');
     expect((await app.request('https://p.example/api/personal-line/notice', {}, env)).status).toBe(401);

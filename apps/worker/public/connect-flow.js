@@ -132,6 +132,7 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
     return result.data;
   }
   const guard = async fn => {
+    if (s.busy) return; // one operation at a time: a click during an automatic status poll is ignored, not interleaved
     s.busy = true; s.error = null; emit();
     try { await fn(); } catch (e) {
       const ex = e?.explained ?? explainApiError({ status: 500 });
@@ -178,7 +179,7 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
       const base = `/api/openchat/managed/connectors/${encodeURIComponent(s.connectionId)}`;
       await call(base + '/start', 'POST');
       await call(base + '/login', 'POST');
-      s.step = 'scan'; s.pollUntil = now() + 120000;
+      s.step = 'scan'; s.pollUntil = now() + 120000; s.status = { phase: 'authenticating' };
       await refreshStatus();
     });
   }
@@ -190,7 +191,7 @@ export function createFlow({ fetcher, now = () => Date.now(), onChange = () => {
   const poll = () => guard(async () => { await refreshStatus(); });
   const reset = () => { Object.assign(s, { key: '', keyIssue: null, notice: null, accepted: false, connectionId: null, status: null, connectedSince: 0, error: null, step: 'key', pollUntil: 0 }); emit(); };
   function view() {
-    const phase = s.status ? describePhase(s.status, { now: now(), connectedSince: s.connectedSince || now() }) : null;
+    const phase = s.status || s.step === 'scan' ? describePhase(s.status ?? { phase: 'unknown' }, { now: now(), connectedSince: s.connectedSince || now() }) : null;
     const index = STEPS.findIndex(x => x.id === s.step);
     return {
       step: s.step, busy: s.busy, error: s.error, keyIssue: s.keyIssue, notice: s.notice, accepted: s.accepted,

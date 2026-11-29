@@ -43,7 +43,7 @@ app.route('/', openchat);
 app.get('/console/personal', c => c.env.ASSETS.fetch(new Request(new URL('/', c.req.url), c.req.raw)));
 app.get('/', c => c.redirect('/console/personal', 302));
 // Static assets of the connection wizard. /demo runs the same wizard against an in-browser mock, never the real API.
-for (const asset of ['/setup.js', '/wizard.js', '/connect-flow.js', '/style.css', '/demo.js']) app.get(asset, c => c.env.ASSETS.fetch(c.req.raw));
+for (const asset of ['/setup.js', '/wizard.js', '/connect-flow.js', '/style.css', '/demo.js', '/demo-qr.js']) app.get(asset, c => c.env.ASSETS.fetch(c.req.raw));
 app.get('/demo', c => c.env.ASSETS.fetch(new Request(new URL('/demo.html', c.req.url), c.req.raw)));
 app.notFound(c => c.json({ success: false, error: 'Not found' }, 404));
 app.onError((_e, c) => c.json({ success: false, error: 'Request failed; inspect state before recovery' }, 503));

@@ -19,3 +19,4 @@ button.primary{background:var(--accent);color:var(--on-accent);font-weight:700}b
 .qr{display:block;width:260px;max-width:100%;height:auto;background:#fff;padding:8px;border-radius:8px}.pin{font-size:3rem;letter-spacing:.3em;font-weight:700;margin:8px 0}
 .prompt{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:14px;border:1px solid var(--accent);border-radius:10px;margin:12px 0;font-size:1.1rem}.prompt q{flex:1;min-width:200px}
 code{background:var(--bg);padding:2px 6px;border-radius:4px;overflow-wrap:anywhere}
+.demo-bar{background:var(--card);border:2px dashed var(--warn);border-radius:12px;padding:12px 16px;margin-bottom:18px}.demo-bar h2{font-size:1rem}.demo-bar div{display:flex;flex-wrap:wrap;gap:6px}.demo-bar button{padding:6px 12px;font-size:.85rem}.demo-bar button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
